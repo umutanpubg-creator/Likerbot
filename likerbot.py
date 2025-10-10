@@ -10,7 +10,7 @@ logging.basicConfig(
 )
 
 # --- YAPILANDIRMA AYARLARI ---
-# 1. BOT TOKEN'INIZI BURAYA YAZIN
+# 1. BOT TOKEN'INIZI BURAYA YAZIn
 BOT_TOKEN = "8110701838:AAFax90395B6DzoH7u539TBTnM0-0gyOxsY" 
 
 # 2. SADECE SİZİN ERIŞIMINIZ İÇİN KULLANICI ID'NİZİ BURAYA YAZIN.
@@ -217,8 +217,9 @@ def main() -> None:
 
     # Botu başlat
     print("Bot başlatılıyor ve dinleniyor...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    application.run_polling(
 
 
 if __name__ == "__main__":
+
     main()

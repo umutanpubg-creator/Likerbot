@@ -10,7 +10,7 @@ logging.basicConfig(
 )
 
 # --- YAPILANDIRMA AYARLARI ---
-BOT_TOKEN = "8110701838:AAFax90395B6DzoH7u539TBTnM0-0gyOxsY"  # Bot token
+BOT_TOKEN = "7282225567:AAFYsfYU1ayZdCH_5GvKQRix984KKA37xLU"  # Bot token
 ADMIN_USER_ID = 7279061074           # Sadece sizin erişiminiz
 # -----------------------------
 
@@ -163,3 +163,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

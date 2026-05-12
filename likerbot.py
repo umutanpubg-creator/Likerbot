@@ -10,54 +10,52 @@ from telegram.ext import (
 TOKEN = "8434611602:AAGh-BF2anG2lLHcL7wM_MnoUd5B16-VySs"
 ADMIN_ID = 8359722718
 
-user_map = {}      # "@username": chat_id
-pending_target = {}  # admin_id: target username
+# chat_id bazlı sistem (username yerine daha sağlam)
+user_map = {}         # chat_id -> True
+pending_target = {}   # admin_id -> target_chat_id
 
 
-# Kullanıcı botla mesaj atarsa kaydet
+# Kullanıcı botu açınca kaydet
 async def register_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.message.from_user
     chat_id = update.message.chat.id
-
-    if user.username:
-        user_map[f"@{user.username}"] = chat_id
+    user_map[chat_id] = True
 
 
-# Admin komutu: /send @username
+# /send komutu
 async def start_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.from_user.id != ADMIN_ID:
         await update.message.reply_text("Yetkin yok!")
         return
 
     if len(context.args) != 1:
-        await update.message.reply_text("Kullanım: /send @username")
+        await update.message.reply_text("Kullanım: /send <chat_id>")
         return
 
-    target = context.args[0]
-
-    if target not in user_map:
-        await update.message.reply_text("Kullanıcı bulunamadı veya botu başlatmamış.")
+    try:
+        target_chat_id = int(context.args[0])
+    except:
+        await update.message.reply_text("Geçersiz chat_id!")
         return
 
-    pending_target[update.message.from_user.id] = target
-    await update.message.reply_text(
-        f"{target} için mesaj/foto/video gönder. Şimdi gönder:"
-    )
+    if target_chat_id not in user_map:
+        await update.message.reply_text("Bu kullanıcı botu başlatmamış.")
+        return
+
+    pending_target[ADMIN_ID] = target_chat_id
+    await update.message.reply_text("Mesaj / foto / video gönderebilirsin.")
 
 
-# Admin içerik gönderirse hedefe ilet
+# Admin içerik gönderme
 async def handle_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_id = update.message.from_user.id
 
-    if admin_id != ADMIN_ID or admin_id not in pending_target:
+    if admin_id != ADMIN_ID:
         return
 
-    target = pending_target[admin_id]
-    chat_id = user_map.get(target)
-
-    if not chat_id:
-        await update.message.reply_text("Hedef kullanıcı bulunamadı.")
+    if admin_id not in pending_target:
         return
+
+    chat_id = pending_target[admin_id]
 
     # TEXT
     if update.message.text:
@@ -73,25 +71,29 @@ async def handle_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
         video = update.message.video.file_id
         await context.bot.send_video(chat_id=chat_id, video=video)
 
-    await update.message.reply_text("İçerik gönderildi ✅")
+    await update.message.reply_text("Gönderildi ✅")
     del pending_target[admin_id]
+
+
+# TEST
+async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Bot çalışıyor ✅")
 
 
 def main():
     app = ApplicationBuilder().token(TOKEN).build()
 
+    # Komutlar
     app.add_handler(CommandHandler("send", start_send))
+    app.add_handler(CommandHandler("test", test))
 
-    app.add_handler(MessageHandler(
-        filters.ALL & ~filters.COMMAND,
-        handle_content
-    ))
+    # Önce admin content handler
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_content))
 
-    app.add_handler(MessageHandler(
-        filters.ALL,
-        register_user
-    ))
+    # sonra user register
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, register_user))
 
+    print("Bot çalışıyor...")
     app.run_polling()
 
 

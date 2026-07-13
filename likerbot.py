@@ -1,101 +1,1833 @@
-from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
-)
+import os
+import json
+import datetime as dt
+import asyncio
+import aiosqlite
+import random
+import time
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, Message, BotCommand
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
-TOKEN = "8434611602:AAGh-BF2anG2lLHcL7wM_MnoUd5B16-VySs"
-ADMIN_ID = 8359722718
+# ======= KONFIG =======
+TOKEN = "8829495006:AAEHPcyNJlQAYLyfsLI0-FJY9nB8jZnS6b4"
+ADMINS = {8165658957, 8359722718, 6567422721}
+REF_BONUS = 2.0
+DAILY_BONUS = 1.0
+CLICK_COOLDOWN_MIN = 10
+CLICK_REWARD_DEFAULT = 0.1
+LOG_CHANNEL_ID = 0
 
-# chat_id bazlı sistem (username yerine daha sağlam)
-user_map = {}         # chat_id -> True
-pending_target = {}   # admin_id -> target_chat_id
+DB_PATH = "stars.db"
 
+# ======= SLOT KONFIG =======
+SLOT_COST = 0.5  # USDT
+SLOT_SYMBOLS = ["🍒", "🍋", "🍊", "🍇", "🔔", "💎", "7️⃣"]
 
-# Kullanıcı botu açınca kaydet
-async def register_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.message.chat.id
-    user_map[chat_id] = True
+# ======= FSM STATE'LER =======
+class WithdrawFSM(StatesGroup):
+    choose = State()
+    contact = State()
 
+class PromoFSM(StatesGroup):
+    waiting = State()
+    create = State()
 
-# /send komutu
-async def start_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID:
-        await update.message.reply_text("Yetkin yok!")
+class SeyfFSM(StatesGroup):
+    waiting = State()
+
+class SetRefFSM(StatesGroup):
+    waiting = State()
+
+class AddChannelFSM(StatesGroup):
+    waiting = State()
+
+class AddTaskFSM(StatesGroup):
+    title = State()
+    url = State()
+    reward = State()
+
+class BalanceFSM(StatesGroup):
+    uid = State()
+    action = State()
+    amount = State()
+
+class ClickSetFSM(StatesGroup):
+    reward = State()
+
+class AdminAddFSM(StatesGroup):
+    uid = State()
+
+class AdminRemoveFSM(StatesGroup):
+    uid = State()
+
+class BroadcastFSM(StatesGroup):
+    waiting = State()
+
+# ======= YENİ FSM STATE'LER =======
+class DepositFSM(StatesGroup):
+    amount = State()
+    wallet = State()
+    verify = State()
+
+# ======= BOT VE DİSPATCHER =======
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+# ======= GIFT OPTIONS =======
+GIFT_OPTIONS = {
+    "bear": "🧸 Ayıcık",
+    "heartbox": "💝 Kalpli Kutu",
+    "gift25": "🎁 Hediye Kutusu",
+    "rose": "🌹 Gül",
+    "cake": "🎂 Pasta",
+    "bouquet": "💐 Buket",
+    "rocket": "🚀 Roket",
+    "champ": "🍾 Şampanya",
+    "cup": "🏆 Kupa",
+    "ring": "💍 Yüzük",
+    "gem": "💎 Elmas"
+}
+
+GIFT_PRICES = {
+    "bear": 15,
+    "heartbox": 15,
+    "gift25": 25,
+    "rose": 25,
+    "cake": 50,
+    "bouquet": 50,
+    "rocket": 50,
+    "champ": 50,
+    "cup": 100,
+    "ring": 100,
+    "gem": 100
+}
+
+# ======= HELPERS =======
+def fmt_stars(x: float) -> str:
+    return f"{int(x) if float(x).is_integer() else x} ⭐"
+
+def fmt_usdt(x: float) -> str:
+    return f"{x:.2f} USDT"
+
+# ======= DATABASE FUNCTIONS =======
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("""CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0,
+            usdt_balance REAL DEFAULT 0,
+            ref_by INTEGER,
+            invited_cnt INTEGER DEFAULT 0,
+            last_daily TEXT,
+            rewarded_ref INTEGER DEFAULT 0,
+            last_click TEXT,
+            total_spins INTEGER DEFAULT 0,
+            total_win REAL DEFAULT 0
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS promos(
+            code TEXT PRIMARY KEY,
+            reward REAL,
+            remaining INTEGER,
+            created_by INTEGER,
+            created_at TEXT
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS channels(
+            username TEXT PRIMARY KEY
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT,
+            url TEXT,
+            reward REAL,
+            type TEXT
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS withdrawals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount REAL,
+            contact TEXT,
+            status TEXT,
+            created_at TEXT,
+            gift TEXT
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS user_tasks(
+            user_id INTEGER,
+            task_id INTEGER,
+            PRIMARY KEY (user_id, task_id)
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS slot_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            symbols TEXT,
+            bet REAL,
+            win REAL,
+            created_at TEXT
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS deposits(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount REAL,
+            wallet_type TEXT,
+            tx_hash TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )""")
+        await con.commit()
+
+        cur = await con.execute("PRAGMA table_info(withdrawals)")
+        cols = [r[1] for r in await cur.fetchall()]
+        if "gift" not in cols:
+            await con.execute("ALTER TABLE withdrawals ADD COLUMN gift TEXT")
+
+        cur = await con.execute("PRAGMA table_info(users)")
+        cols = [r[1] for r in await cur.fetchall()]
+        if "last_click" not in cols:
+            await con.execute("ALTER TABLE users ADD COLUMN last_click TEXT")
+        if "usdt_balance" not in cols:
+            await con.execute("ALTER TABLE users ADD COLUMN usdt_balance REAL DEFAULT 0")
+        if "total_spins" not in cols:
+            await con.execute("ALTER TABLE users ADD COLUMN total_spins INTEGER DEFAULT 0")
+        if "total_win" not in cols:
+            await con.execute("ALTER TABLE users ADD COLUMN total_win REAL DEFAULT 0")
+
+        await con.commit()
+        await con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('click_reward', ?)",
+                          (str(CLICK_REWARD_DEFAULT),))
+        await con.commit()
+
+async def get_setting(key: str, default: str) -> str:
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = await cur.fetchone()
+        return row[0] if row else default
+
+async def set_setting(key: str, value: str):
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, value))
+        await con.commit()
+
+async def admins_all() -> list:
+    base = set(ADMINS)
+    if os.path.exists("admins.json"):
+        with open("admins.json", "r") as f:
+            base |= set(json.load(f))
+    return list(base)
+
+async def is_admin(uid: int) -> bool:
+    return uid in await admins_all()
+
+async def add_admin(uid: int):
+    cur = set(await admins_all())
+    cur.add(uid)
+    with open("admins.json", "w") as f:
+        json.dump(list(cur), f)
+
+async def remove_admin(uid: int):
+    cur = set(await admins_all())
+    if uid in cur:
+        cur.remove(uid)
+        with open("admins.json", "w") as f:
+            json.dump(list(cur), f)
+
+async def ensure_user(uid: int, ref_by: int = None):
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id FROM users WHERE id=?", (uid,))
+        if not await cur.fetchone():
+            await con.execute("INSERT INTO users(id, balance, usdt_balance, ref_by) VALUES(?,?,?,?)",
+                              (uid, 0, 0, (ref_by if ref_by != uid else None)))
+            await con.commit()
+
+async def get_balance(uid: int) -> float:
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT balance FROM users WHERE id=?", (uid,))
+        row = await cur.fetchone()
+        return float(row[0]) if row else 0.0
+
+async def get_usdt_balance(uid: int) -> float:
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT usdt_balance FROM users WHERE id=?", (uid,))
+        row = await cur.fetchone()
+        return float(row[0]) if row else 0.0
+
+async def add_usdt(uid: int, amount: float):
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("UPDATE users SET usdt_balance = usdt_balance + ? WHERE id=?", (amount, uid))
+        await con.commit()
+
+async def sub_usdt(uid: int, amount: float) -> bool:
+    bal = await get_usdt_balance(uid)
+    if bal < amount:
+        return False
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("UPDATE users SET usdt_balance = usdt_balance - ? WHERE id=?", (amount, uid))
+        await con.commit()
+    return True
+
+async def add_stars(uid: int, amount: float):
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("UPDATE users SET balance = balance + ? WHERE id=?", (amount, uid))
+        await con.commit()
+
+async def sub_stars(uid: int, amount: float) -> bool:
+    bal = await get_balance(uid)
+    if bal < amount:
+        return False
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("UPDATE users SET balance = balance - ? WHERE id=?", (amount, uid))
+        await con.commit()
+    return True
+
+async def required_channels():
+    return []
+
+async def check_all_memberships(uid: int) -> bool:
+    return True
+
+async def reward_after_join(uid: int):
+    pass
+
+# ======= SLOT FUNCTIONS =======
+def slot_spin() -> tuple:
+    """Slot çevirme - FULL PYTHON"""
+    symbols = [random.choice(SLOT_SYMBOLS) for _ in range(3)]
+    
+    # 777 - %0 şans (asla gelmez)
+    while symbols == ["7️⃣", "7️⃣", "7️⃣"]:
+        symbols = [random.choice(SLOT_SYMBOLS) for _ in range(3)]
+    
+    # Kazanç hesapla
+    win_multiplier = 0
+    if symbols[0] == symbols[1] == symbols[2]:
+        win_multiplier = 10
+    elif symbols[0] == symbols[1] or symbols[1] == symbols[2] or symbols[0] == symbols[2]:
+        win_multiplier = 2
+    
+    win_amount = win_multiplier * SLOT_COST
+    return symbols, win_amount, win_multiplier
+
+# ======= MENU KEYBOARDS =======
+def main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⭐ Ýyldyz Fermasy", callback_data="earn")],
+        [InlineKeyboardButton(text="🤝 Referal Al", callback_data="referal")],
+        [InlineKeyboardButton(text="👤 Profil", callback_data="profile")],
+        [InlineKeyboardButton(text="🧩 Ýumuşlar", callback_data="tasks")],
+        [InlineKeyboardButton(text="🚀 Buust", callback_data="boost")],
+        [InlineKeyboardButton(text="💫 Çalşyrmak", callback_data="exchange")],
+        [InlineKeyboardButton(text="📚 Gollanma | FAQ", callback_data="faq")],
+        [InlineKeyboardButton(text="🎮 Mini Oýunlar", callback_data="games")],
+        [InlineKeyboardButton(text="🏆 Top", callback_data="top")],
+        [InlineKeyboardButton(text="💭 Teswirler", callback_data="reviews")],
+        [InlineKeyboardButton(text="🎰 777 SLOT", callback_data="slot_menu")]
+    ])
+
+def admin_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👑 Admin goş", callback_data="a_add")],
+        [InlineKeyboardButton(text="🚫 Admin aýyr", callback_data="a_del")],
+        [InlineKeyboardButton(text="🎟 Promokod goş", callback_data="p_add")],
+        [InlineKeyboardButton(text="🎟 Promokod sanaw", callback_data="p_list")],
+        [InlineKeyboardButton(text="🔁 Referal bonus", callback_data="set_ref")],
+        [InlineKeyboardButton(text="📢 Kanal goş", callback_data="c_add")],
+        [InlineKeyboardButton(text="🗑 Kanal aýyr", callback_data="c_del")],
+        [InlineKeyboardButton(text="📃 Kanallar", callback_data="c_list")],
+        [InlineKeyboardButton(text="🧩 Ýumuş goş", callback_data="t_add")],
+        [InlineKeyboardButton(text="📃 Ýumuş sanaw", callback_data="t_list")],
+        [InlineKeyboardButton(text="💳 Balans +/−", callback_data="b_edit")],
+        [InlineKeyboardButton(text="💼 Çykarma sanaw", callback_data="w_list")],
+        [InlineKeyboardButton(text="🖱 Kliker sazla", callback_data="click_set")],
+        [InlineKeyboardButton(text="🔐 Seyf kody", callback_data="seyf_code")],
+        [InlineKeyboardButton(text="📢 Ugtatma iber", callback_data="broadcast")],
+        [InlineKeyboardButton(text="🎰 Slot Ayarları", callback_data="slot_settings")]
+    ])
+
+def slot_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎰 ÇEVİR (0.50 USDT)", callback_data="spin")],
+        [InlineKeyboardButton(text="💰 Bakiye Yükle", callback_data="deposit")],
+        [InlineKeyboardButton(text="📊 Slot İstatistikleri", callback_data="slot_stats")],
+        [InlineKeyboardButton(text="⬅️ Ana Menü", callback_data="back_home")]
+    ])
+
+def deposit_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="5 USDT", callback_data="deposit:5")],
+        [InlineKeyboardButton(text="10 USDT", callback_data="deposit:10")],
+        [InlineKeyboardButton(text="25 USDT", callback_data="deposit:25")],
+        [InlineKeyboardButton(text="50 USDT", callback_data="deposit:50")],
+        [InlineKeyboardButton(text="100 USDT", callback_data="deposit:100")],
+        [InlineKeyboardButton(text="⬅️ Geri", callback_data="slot_menu")]
+    ])
+
+def deposit_wallets_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🟡 Binance", callback_data="wallet:binance")],
+        [InlineKeyboardButton(text="🔵 Bybit", callback_data="wallet:bybit")],
+        [InlineKeyboardButton(text="💎 Telegram Wallet", callback_data="wallet:telegram")],
+        [InlineKeyboardButton(text="🟣 Trust Wallet", callback_data="wallet:trust")],
+        [InlineKeyboardButton(text="🟠 MetaMask", callback_data="wallet:metamask")],
+        [InlineKeyboardButton(text="⬅️ Geri", callback_data="deposit")]
+    ])
+
+def back_menu(text="⬅️ Yzyna", cb="back_home"):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=cb)]
+    ])
+
+# ======= COMMANDS =======
+@dp.message(Command("start"))
+async def start(message: Message):
+    args = message.text.split(maxsplit=1)
+    ref = None
+    if len(args) == 2:
+        try:
+            p = int(args[1])
+            if p != message.from_user.id:
+                ref = p
+        except:
+            pass
+
+    await ensure_user(message.from_user.id, ref)
+
+    await message.answer(
+        "✨ *Ýyldyz Fermer Botuna Hoş Geldiňiz!* ✨\n\n"
+        "Ýyldyzlary ferma etmek, dostlary çagyrmak we göni oýunlar bilen "
+        "ýyldyz gazanyň! Gazanan ýyldyzlaryňyzy sowgatlara çalşyryň we "
+        "hakyky harytlara eýe boluň! 🌟\n\n"
+        "🎰 *YENİ!* 777 Slot oyunu ile USDT kazanın!\n"
+        "💰 Her çevirme: 0.50 USDT",
+        reply_markup=main_menu(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(Command("admin"))
+async def admin_entry(message: Message):
+    if not await is_admin(message.from_user.id):
+        await message.answer("⛔ Bu komut sadece adminler içindir!")
+        return
+    await message.answer("🛠 Admin panel", reply_markup=admin_kb())
+
+@dp.message(Command("help"))
+async def help_cmd(message: Message):
+    await message.answer("Komandalar: /start, /help, /admin (adminler üçin).")
+
+# ======= SLOT MENU =======
+@dp.callback_query(lambda c: c.data == "slot_menu")
+async def slot_menu(callback: CallbackQuery):
+    usdt_bal = await get_usdt_balance(callback.from_user.id)
+    
+    text = "🎰 *777 SLOT MAKİNESİ* 🎰\n\n"
+    text += "┌─────┬─────┬─────┐\n"
+    text += "│  🍒  │  🍋  │  🍊  │\n"
+    text += "└─────┴─────┴─────┘\n\n"
+    text += f"💰 *USDT Balans:* `{fmt_usdt(usdt_bal)}`\n"
+    text += f"🎯 *Bahis:* {SLOT_COST:.2f} USDT\n\n"
+    text += "📊 *Kazanç Oranları:*\n"
+    text += "• 3 aynı sembol: 10x\n"
+    text += "• 2 aynı sembol: 2x\n"
+    text += "• 💎 777: 100x (Çok nadir!)\n\n"
+    text += "🔄 Çevirmek için butona tıklayın!"
+    
+    await callback.message.edit_text(
+        text,
+        reply_markup=slot_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+# ======= SLOT ÇEVİR =======
+@dp.callback_query(lambda c: c.data == "spin")
+async def spin_slot(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    await ensure_user(user_id)
+    
+    # Bakiyeyi kontrol et
+    balance = await get_usdt_balance(user_id)
+    if balance < SLOT_COST:
+        await callback.answer(
+            f"❌ Yeterli USDT bakiyeniz yok!\n"
+            f"💰 Bakiyeniz: {fmt_usdt(balance)}\n"
+            f"🎰 Gereken: {fmt_usdt(SLOT_COST)}",
+            show_alert=True
+        )
+        return
+    
+    # Bahsi düş
+    ok = await sub_usdt(user_id, SLOT_COST)
+    if not ok:
+        await callback.answer("❌ Hata oluştu!", show_alert=True)
+        return
+    
+    # Slot çevir
+    symbols, win_amount, win_multiplier = slot_spin()
+    
+    # Kazancı ekle
+    if win_amount > 0:
+        await add_usdt(user_id, win_amount)
+    
+    # İstatistikleri güncelle
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute(
+            "UPDATE users SET total_spins = total_spins + 1, total_win = total_win + ? WHERE id=?",
+            (win_amount, user_id)
+        )
+        await con.execute(
+            "INSERT INTO slot_history(user_id, symbols, bet, win, created_at) VALUES(?,?,?,?,?)",
+            (user_id, "".join(symbols), SLOT_COST, win_amount, dt.datetime.utcnow().isoformat())
+        )
+        await con.commit()
+    
+    new_balance = await get_usdt_balance(user_id)
+    
+    # Sonucu göster
+    result_text = "🎰 *777 SLOT* 🎰\n\n"
+    result_text += "┌─────┬─────┬─────┐\n"
+    result_text += f"│  {symbols[0]}  │  {symbols[1]}  │  {symbols[2]}  │\n"
+    result_text += "└─────┴─────┴─────┘\n\n"
+    
+    if win_amount > 0:
+        result_text += f"🎉 *KAZANDINIZ!* 🎉\n"
+        result_text += f"💰 {win_multiplier}x = {fmt_usdt(win_amount)}\n"
+    else:
+        result_text += f"😔 Maalesef kaybettiniz.\n"
+    
+    result_text += f"\n💵 *Yeni USDT Balans:* `{fmt_usdt(new_balance)}`"
+    
+    await callback.message.edit_text(
+        result_text,
+        reply_markup=slot_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+# ======= SLOT İSTATİSTİKLERİ =======
+@dp.callback_query(lambda c: c.data == "slot_stats")
+async def slot_stats(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute(
+            "SELECT total_spins, total_win FROM users WHERE id=?",
+            (user_id,)
+        )
+        row = await cur.fetchone()
+        total_spins, total_win = row if row else (0, 0)
+        
+        cur = await con.execute(
+            "SELECT COUNT(*) FROM slot_history WHERE user_id=? AND win > 0",
+            (user_id,)
+        )
+        wins = (await cur.fetchone())[0]
+        
+        cur = await con.execute(
+            "SELECT symbols, bet, win FROM slot_history WHERE user_id=? ORDER BY id DESC LIMIT 5",
+            (user_id,)
+        )
+        recent = await cur.fetchall()
+    
+    win_rate = (wins / total_spins * 100) if total_spins > 0 else 0
+    net = total_win - (total_spins * SLOT_COST)
+    
+    text = "📊 *Slot İstatistiklerim* 📊\n\n"
+    text += f"🎰 Toplam Oyun: {total_spins}\n"
+    text += f"✅ Kazanılan Oyun: {wins}\n"
+    text += f"📈 Kazanç Oranı: {win_rate:.1f}%\n"
+    text += f"💰 Toplam Kazanç: {fmt_usdt(total_win)}\n"
+    text += f"📉 Net Durum: {fmt_usdt(net)}\n\n"
+    
+    if recent:
+        text += "🔄 *Son 5 Oyun:*\n"
+        for symbols, bet, win in recent:
+            emoji = "✅" if win > 0 else "❌"
+            text += f"{emoji} {symbols} | Kazanç: {fmt_usdt(win)}\n"
+    else:
+        text += "Henüz oyun oynamadınız! 🎰"
+    
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎰 Slot'a Dön", callback_data="slot_menu")],
+            [InlineKeyboardButton(text="🏠 Ana Menü", callback_data="back_home")]
+        ]),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+# ======= DEPOSIT SİSTEMİ =======
+@dp.callback_query(lambda c: c.data == "deposit")
+async def deposit_menu(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(DepositFSM.amount)
+    await callback.message.edit_text(
+        "💰 *Bakiye Yükle* 💰\n\n"
+        "Yüklemek istediğiniz USDT miktarını girin:\n"
+        "(Minimum: 5 USDT, Maksimum: 1000 USDT)\n\n"
+        "Örnek: `50` veya `100.50`",
+        reply_markup=back_menu("⬅️ Geri", "slot_menu"),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(DepositFSM.amount)
+async def deposit_amount(message: Message, state: FSMContext):
+    try:
+        amount = float(message.text.replace(",", "."))
+        if amount < 5:
+            await message.reply("❌ Minimum yükleme miktarı 5 USDT'dir.")
+            return
+        if amount > 1000:
+            await message.reply("❌ Maksimum yükleme miktarı 1000 USDT'dir.")
+            return
+    except:
+        await message.reply("❌ Geçerli bir miktar girin. Örnek: `50` veya `100.50`")
+        return
+    
+    await state.update_data(amount=amount)
+    await state.set_state(DepositFSM.wallet)
+    
+    await message.reply(
+        f"💰 *Yüklenecek Miktar:* {fmt_usdt(amount)}\n\n"
+        "Lütfen ödeme yapmak istediğiniz cüzdanı seçin:",
+        reply_markup=deposit_wallets_kb(),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data.startswith("wallet:"), DepositFSM.wallet)
+async def deposit_wallet(callback: CallbackQuery, state: FSMContext):
+    wallet_type = callback.data.split(":")[1]
+    data = await state.get_data()
+    amount = data.get("amount", 0)
+    
+    wallet_names = {
+        "binance": "🟡 Binance",
+        "bybit": "🔵 Bybit",
+        "telegram": "💎 Telegram Wallet",
+        "trust": "🟣 Trust Wallet",
+        "metamask": "🟠 MetaMask"
+    }
+    
+    # Ödeme adresi oluştur (KENDİ USDT ADRESİNİZİ GİRİN)
+    deposit_address = "0xe970c27c45fbed1c04937411e2ace18ae683615b"
+    tx_id = f"DEP_{int(time.time())}_{callback.from_user.id}"
+    
+    await state.update_data(wallet_type=wallet_type, tx_hash=tx_id)
+    await state.set_state(DepositFSM.verify)
+    
+    await callback.message.edit_text(
+        f"💳 *Ödeme Bilgileri*\n\n"
+        f"💰 *Miktar:* {fmt_usdt(amount)}\n"
+        f"💳 *Cüzdan:* {wallet_names.get(wallet_type, wallet_type)}\n"
+        f"📋 *Gönderme Adresi:*\n`{deposit_address}`\n\n"
+        f"🆔 *İşlem ID:* `{tx_id}`\n\n"
+        f"📤 *ÖNEMLİ:* Belirtilen USDT miktarını yukarıdaki adrese gönderin.\n"
+        f"Ödeme tamamlandıktan sonra 'Ödeme Doğrula' butonuna tıklayın.\n\n"
+        f"⚠️ *Not:* İşlem ağda onaylanması 5-10 dakika sürebilir.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Ödeme Doğrula", callback_data="verify_payment")],
+            [InlineKeyboardButton(text="⬅️ Geri", callback_data="slot_menu")]
+        ]),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.callback_query(lambda c: c.data == "verify_payment", DepositFSM.verify)
+async def verify_payment(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    amount = data.get("amount", 0)
+    wallet_type = data.get("wallet_type", "unknown")
+    tx_hash = data.get("tx_hash", "")
+    
+    # DEMO: Her zaman başarılı (GERÇEK UYGULAMADA API İLE DOĞRULAMA YAPIN)
+    is_verified = True
+    
+    if is_verified:
+        await add_usdt(callback.from_user.id, amount)
+        
+        async with aiosqlite.connect(DB_PATH) as con:
+            await con.execute(
+                "INSERT INTO deposits(user_id, amount, wallet_type, tx_hash, status, created_at) VALUES(?,?,?,?,?,?)",
+                (callback.from_user.id, amount, wallet_type, tx_hash, "completed", dt.datetime.utcnow().isoformat())
+            )
+            await con.commit()
+        
+        new_balance = await get_usdt_balance(callback.from_user.id)
+        
+        await callback.message.edit_text(
+            f"✅ *Ödeme Başarıyla Doğrulandı!* ✅\n\n"
+            f"💰 *Yüklenen Miktar:* {fmt_usdt(amount)}\n"
+            f"💳 *Cüzdan:* {wallet_type}\n"
+            f"🆔 *İşlem ID:* `{tx_hash}`\n\n"
+            f"💵 *Yeni USDT Balansınız:* `{fmt_usdt(new_balance)}`\n\n"
+            f"🎰 Artık slot oynamaya başlayabilirsiniz!",
+            reply_markup=slot_kb(),
+            parse_mode="Markdown"
+        )
+        
+        # Admin'e bildirim
+        for admin_id in ADMINS:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"💰 *Yeni Yatırım!*\n\n"
+                    f"👤 Kullanıcı: {callback.from_user.id}\n"
+                    f"💰 Miktar: {fmt_usdt(amount)}\n"
+                    f"💳 Cüzdan: {wallet_type}\n"
+                    f"🆔 TX: `{tx_hash}`",
+                    parse_mode="Markdown"
+                )
+            except:
+                pass
+    else:
+        await callback.message.edit_text(
+            "❌ *Ödeme Doğrulanamadı!* ❌\n\n"
+            "Ödemeniz henüz ağda onaylanmamış olabilir.\n"
+            "Lütfen 5 dakika bekleyip tekrar deneyin.\n\n"
+            "Sorun devam ederse admin ile iletişime geçin.",
+            reply_markup=back_menu("⬅️ Geri", "slot_menu"),
+            parse_mode="Markdown"
+        )
+    
+    await state.clear()
+    await callback.answer()
+
+# ======= ADMIN SLOT AYARLARI =======
+@dp.callback_query(lambda c: c.data == "slot_settings")
+async def slot_settings(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    
+    await callback.message.edit_text(
+        "🎰 *Slot Ayarları* 🎰\n\n"
+        f"💰 *Bahis Miktarı:* {fmt_usdt(SLOT_COST)}\n"
+        f"🎯 *Semboller:* {' '.join(SLOT_SYMBOLS)}\n\n"
+        "📊 *Kazanç Oranları:*\n"
+        "• 3 aynı: 10x\n"
+        "• 2 aynı: 2x\n"
+        "• 777: 100x (%0 şans)\n\n"
+        "🔧 Ayarları değiştirmek için:\n"
+        "/set_slot_bet <miktar>\n"
+        "/set_slot_symbols <semboller>",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(Command("set_slot_bet"))
+async def set_slot_bet(message: Message):
+    if not await is_admin(message.from_user.id):
+        return
+    
+    try:
+        parts = message.text.split()
+        if len(parts) != 2:
+            await message.reply("Kullanım: /set_slot_bet <miktar>")
+            return
+        new_bet = float(parts[1])
+        if new_bet <= 0:
+            await message.reply("Miktar 0'dan büyük olmalı!")
+            return
+        
+        global SLOT_COST
+        SLOT_COST = new_bet
+        await set_setting("slot_bet", str(new_bet))
+        await message.reply(f"✅ Slot bahis miktarı: {fmt_usdt(new_bet)} olarak güncellendi!")
+    except:
+        await message.reply("❌ Geçerli bir miktar girin!")
+
+# ======= BROADCAST =======
+@dp.callback_query(lambda c: c.data == "broadcast")
+async def cb_broadcast(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("⛔ Bu işlemi yapmaya yetkiniz yok!", show_alert=True)
         return
 
-    if len(context.args) != 1:
-        await update.message.reply_text("Kullanım: /send <chat_id>")
+    await state.set_state(BroadcastFSM.waiting)
+    await callback.message.edit_text(
+        "📢 *Ugtatma ibermek*\n\n"
+        "Aşakda ähli ulanyjylara iberjek habaryňyzy ýazyň:\n\n"
+        "⚠️ *Bellik:* Bu habar ähli ulanyjylara iberiler!",
+        reply_markup=back_menu("⬅️ Yzyna", "back_admin"),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(BroadcastFSM.waiting)
+async def broadcast_send(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
         return
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id FROM users")
+        rows = await cur.fetchall()
+        users = [row[0] for row in rows]
+
+    if not users:
+        await message.reply("❌ Hiç ulanyjy tapylmady!", reply_markup=admin_kb())
+        await state.clear()
+        return
+
+    sent = 0
+    failed = 0
+
+    await message.reply(
+        f"🔄 Ugratma başlandy!\n"
+        f"👥 Jemi ulanyjylar: {len(users)}\n"
+        f"⏳ Bu birnäçe minut wagt alyp biler...",
+        reply_markup=admin_kb()
+    )
+
+    for uid in users:
+        try:
+            await bot.send_message(
+                uid,
+                f"📢 *Ugtatma!*\n\n{message.text}",
+                parse_mode="Markdown"
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await message.reply(
+        f"✅ *Ugratma tamam!*\n\n"
+        f"✅ İberilen: {sent}\n"
+        f"❌ Başa düşmedik: {failed}\n"
+        f"👥 Jemi: {len(users)}",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "back_admin")
+async def back_admin(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    await callback.message.edit_text("🛠 Admin panel", reply_markup=admin_kb())
+
+# ======= MEVCUT CALLBACK HANDLERS =======
+@dp.callback_query(lambda c: c.data == "profile")
+async def cb_profile(callback: CallbackQuery):
+    try:
+        user_id = callback.from_user.id
+        await ensure_user(user_id)
+
+        username = callback.from_user.username
+        first_name = callback.from_user.first_name
+
+        bal = await get_balance(user_id)
+        usdt = await get_usdt_balance(user_id)
+
+        async with aiosqlite.connect(DB_PATH) as con:
+            cur = await con.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE user_id=? AND status='approved'", (user_id,))
+            wd_total = float((await cur.fetchone())[0])
+            cur = await con.execute("SELECT invited_cnt FROM users WHERE id=?", (user_id,))
+            invited_row = await cur.fetchone()
+            invited = invited_row[0] if invited_row else 0
+            cur = await con.execute("SELECT total_spins, total_win FROM users WHERE id=?", (user_id,))
+            row = await cur.fetchone()
+            spins, wins = row if row else (0, 0)
+
+        bot_user = await bot.get_me()
+        ref_link = f"https://t.me/{bot_user.username}?start={user_id}"
+
+        user_display = f"@{username}" if username else first_name
+        text = (
+            f"👤 *Profil* 👤\n\n"
+            f"📛 *Ady:* {user_display}\n"
+            f"🆔 *ID:* `{user_id}`\n"
+            f"⭐ *Ýyldyz Balans:* `{fmt_stars(bal)}`\n"
+            f"💰 *USDT Balans:* `{fmt_usdt(usdt)}`\n"
+            f"💸 *Jemi Çykarylan:* `{fmt_stars(wd_total)}`\n"
+            f"👥 *Çagyrylan Dostlar:* `{invited}`\n"
+            f"🎰 *Slot Oyunları:* {spins}\n"
+            f"🏆 *Slot Kazanç:* {fmt_usdt(wins)}\n"
+            f"🔗 *Referal Link:* {ref_link}"
+        )
+
+        await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+    except Exception as e:
+        print(f"❌ Profil hatası: {e}")
+        await callback.message.edit_text(
+            "❌ Profil yüklenirken bir hata oluştu. Lütfen daha sonra tekrar deneyin.",
+            reply_markup=back_menu()
+        )
+
+@dp.callback_query(lambda c: c.data == "earn")
+async def cb_earn(callback: CallbackQuery):
+    bal = await get_balance(callback.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🖱 Kliker", callback_data="clicker")],
+        [InlineKeyboardButton(text="🎉 Gündelik Bonus", callback_data="daily")],
+        [InlineKeyboardButton(text="🎟 Promokod", callback_data="promo")],
+        [InlineKeyboardButton(text="🔐 Seyf", callback_data="seyf")],
+        [InlineKeyboardButton(text="⬅️ Yzyna", callback_data="back_home")]
+    ])
+
+    await callback.message.edit_text(
+        f"⭐ *Ýyldyz Fermasy* ⭐\n\n"
+        f"💰 *Siziň balansyňyz:* `{fmt_stars(bal)}`\n\n"
+        "Aşakdaky usullar bilen ýyldyz gazanyň:",
+        reply_markup=kb,
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data == "referal")
+async def cb_referal(callback: CallbackQuery):
+    bot_user = await bot.get_me()
+    ref_link = f"https://t.me/{bot_user.username}?start={callback.from_user.id}"
+    text = (
+        "🤝 *Referal Sistemi* 🤝\n\n"
+        f"*Siziň referal linkiňiz:*\n`{ref_link}`\n\n"
+        f"*Her bir dostuňyz üçin alarsyňyz:* +{fmt_stars(REF_BONUS)}\n\n"
+        "⚠️ *Bellik:* Dostuňyz ähli kanallara goşulmaly we täze ulanyjy bolmaly!"
+    )
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "clicker")
+async def cb_clicker(callback: CallbackQuery):
+    await ensure_user(callback.from_user.id)
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT last_click FROM users WHERE id=?", (callback.from_user.id,))
+        row = await cur.fetchone()
+        last = row[0] if row else None
+        now = dt.datetime.utcnow()
+        if last:
+            last_dt = dt.datetime.fromisoformat(last)
+            left = last_dt + dt.timedelta(minutes=CLICK_COOLDOWN_MIN) - now
+            if left.total_seconds() > 0:
+                mins = int(left.total_seconds() // 60)
+                secs = int(left.total_seconds() % 60)
+                return await callback.answer(f"⌛ {mins}m {secs}s garaşyň.", show_alert=True)
+
+    reward = float(await get_setting("click_reward", str(CLICK_REWARD_DEFAULT)))
+    await add_stars(callback.from_user.id, reward)
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("UPDATE users SET last_click=? WHERE id=?", (now.isoformat(), callback.from_user.id))
+        await con.commit()
+
+    bal = await get_balance(callback.from_user.id)
+    await callback.message.edit_text(
+        f"🖱 *Kliker* 🖱\n\n"
+        f"✅ *Täze klik:* +{fmt_stars(reward)}\n"
+        f"💰 *Jemi balans:* `{fmt_stars(bal)}`\n\n"
+        f"⏰ *Soňky klikden:* 0s\n"
+        f"🔄 *Indiki klik üçin:* {CLICK_COOLDOWN_MIN}min",
+        reply_markup=back_menu("🔄 Klik et", "clicker"),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data == "daily")
+async def cb_daily(callback: CallbackQuery):
+    await ensure_user(callback.from_user.id)
+    today = dt.date.today().isoformat()
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT last_daily FROM users WHERE id=?", (callback.from_user.id,))
+        row = await cur.fetchone()
+        last = row[0] if row else None
+        if last == today:
+            await callback.answer("Bugünkü bonusy eýýäm aldyňyz.", show_alert=True)
+            return
+        await con.execute("UPDATE users SET balance = balance + ?, last_daily=? WHERE id=?",
+                          (DAILY_BONUS, today, callback.from_user.id))
+        await con.commit()
+
+    bal = await get_balance(callback.from_user.id)
+    await callback.message.edit_text(
+        f"🎉 *Gündelik Bonus* 🎉\n\n"
+        f"✅ *Alyndy:* +{fmt_stars(DAILY_BONUS)}\n"
+        f"💰 *Täze balans:* `{fmt_stars(bal)}`\n\n"
+        "⏰ *Indiki bonus:* 24 sagatdan",
+        reply_markup=back_menu(),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data == "promo")
+async def cb_promo(callback: CallbackQuery, state: FSMContext):
+    await ensure_user(callback.from_user.id)
+    await state.set_state(PromoFSM.waiting)
+    await callback.message.edit_text("🎟 Promokodyňyzy ýazyň:", reply_markup=back_menu())
+
+@dp.message(PromoFSM.waiting)
+async def promo_redeem(message: Message, state: FSMContext):
+    code = message.text.strip().upper()
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT reward, remaining FROM promos WHERE code=?", (code,))
+        row = await cur.fetchone()
+        if not row:
+            await message.reply("❌ Nädogry promokod.", reply_markup=main_menu())
+            await state.clear()
+            return
+        reward, remaining = row
+        if remaining <= 0:
+            await message.reply("⛔ Bu promokodyň aktiwasiýasy gutardy.", reply_markup=main_menu())
+            await state.clear()
+            return
+        await con.execute("UPDATE promos SET remaining=remaining-1 WHERE code=?", (code,))
+        await con.commit()
+        await add_stars(message.from_user.id, float(reward))
+
+        bal = await get_balance(message.from_user.id)
+        await message.reply(
+            f"🎉 *Promokod Kabul Edildi!* 🎉\n\n"
+            f"✅ *Alyndy:* +{fmt_stars(float(reward))}\n"
+            f"💰 *Täze balans:* `{fmt_stars(bal)}`\n\n"
+            f"🔄 *Galan aktiwasiýa:* {remaining - 1}",
+            reply_markup=main_menu(),
+            parse_mode="Markdown"
+        )
+        await state.clear()
+
+@dp.callback_query(lambda c: c.data == "tasks")
+async def cb_tasks(callback: CallbackQuery):
+    await ensure_user(callback.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id, title, url, reward FROM tasks WHERE type='join' ORDER BY id DESC")
+        rows = await cur.fetchall()
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[])
+        for tid, title, url, reward in rows:
+            kb.inline_keyboard.append([InlineKeyboardButton(text=f"{title} (+{int(reward)}⭐)", url=url)])
+        if rows:
+            kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Tassyklat", callback_data="task_verify")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Yzyna", callback_data="back_home")])
+
+        text = "🧩 *Ýumuşlar* 🧩\n\n"
+        if rows:
+            text += "Aşakdaky kanallara agza boluň we baýrak gazanyň:\n\n"
+            for i, (tid, title, url, reward) in enumerate(rows, 1):
+                text += f"{i}. {title} - *{int(reward)}⭐*\n"
+        else:
+            text += "Häzirlikde elýeterli ýumuşlar ýok 🫤"
+
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "task_verify")
+async def cb_task_verify(callback: CallbackQuery):
+    ok_req = await check_all_memberships(callback.from_user.id)
+    reward_total = 0.0
+    new_done = []
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id, url, reward FROM tasks WHERE type='join'")
+        rows = await cur.fetchall()
+        cur = await con.execute("SELECT task_id FROM user_tasks WHERE user_id=?", (callback.from_user.id,))
+        done_set = {r[0] for r in await cur.fetchall()}
+        ok_tasks = True
+        for tid, url, reward in rows:
+            username = "@" + url.split("t.me/")[-1].split("/")[-1]
+            try:
+                member = await bot.get_chat_member(username, callback.from_user.id)
+                if member.status in ("left", "kicked"):
+                    ok_tasks = False
+                else:
+                    if tid not in done_set:
+                        reward_total += float(reward)
+                        new_done.append((tid, float(reward)))
+            except Exception:
+                ok_tasks = False
+
+        if ok_req and ok_tasks:
+            if reward_total > 0:
+                await add_stars(callback.from_user.id, reward_total)
+                await con.executemany("INSERT OR IGNORE INTO user_tasks(user_id, task_id) VALUES(?,?)",
+                                      [(callback.from_user.id, tid) for tid, _ in new_done])
+                await con.commit()
+                await reward_after_join(callback.from_user.id)
+            if reward_total == 0:
+                await callback.answer("Bu ýumuşlary eýýäm ýerine ýetiripsiňiz. 👍", show_alert=True)
+            else:
+                await callback.answer(f"🎉 Ýumuşlar tassyklanyldy. +{fmt_stars(reward_total)}", show_alert=True)
+        else:
+            await callback.answer("Kanalara doly agza bolmadyk ýaly. Gaýtadan barlaň.", show_alert=True)
+
+@dp.callback_query(lambda c: c.data == "exchange")
+async def cb_exchange(callback: CallbackQuery, state: FSMContext):
+    await ensure_user(callback.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for code, name in GIFT_OPTIONS.items():
+        price = GIFT_PRICES[code]
+        kb.inline_keyboard.append([InlineKeyboardButton(text=f"{name} ({int(price)}⭐)", callback_data=f"gift:{code}")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Yzyna", callback_data="back_home")])
+
+    bal = await get_balance(callback.from_user.id)
+    await state.set_state(WithdrawFSM.choose)
+    await callback.message.edit_text(
+        f"💫 *Çalşyrmak* 💫\n\n"
+        f"💰 *Balansyňyz:* `{fmt_stars(bal)}`\n\n"
+        "Aşakdaky sowgatlardan birini saýlaň:",
+        reply_markup=kb,
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data.startswith("gift:"), WithdrawFSM.choose)
+async def w_choose_gift(callback: CallbackQuery, state: FSMContext):
+    code = callback.data.split(":")[1]
+    if code not in GIFT_OPTIONS:
+        return await callback.answer("Tapylmady.")
+
+    label = GIFT_OPTIONS[code]
+    cost = GIFT_PRICES[code]
+
+    bal = await get_balance(callback.from_user.id)
+    if bal < cost:
+        return await callback.answer(f"Balans ýeterlik däl. Gerek {int(cost)}⭐", show_alert=True)
+
+    await state.update_data(gift_code=code, gift_label=label, amount=cost)
+    await state.set_state(WithdrawFSM.contact)
+    await callback.message.edit_text(
+        f"🎁 *Saýlanan Sowgat:* {label}\n\n"
+        "📨 *Habarlaşmak üçin kontakt/nik/ID ýazyň:*",
+        reply_markup=back_menu(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(WithdrawFSM.contact)
+async def w_contact(message: Message, state: FSMContext):
+    data = await state.get_data()
+    amt = float(data["amount"])
+    ok = await sub_stars(message.from_user.id, amt)
+    if not ok:
+        await message.reply("Balans ýeterlik däl.", reply_markup=main_menu())
+        await state.clear()
+        return
+
+    gift_label = data.get("gift_label", "—")
+    gift_code = data.get("gift_code", "")
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute(
+            "INSERT INTO withdrawals(user_id, amount, contact, status, created_at, gift) VALUES(?,?,?,?,?,?)",
+            (message.from_user.id, amt, message.text.strip(), "pending", dt.datetime.utcnow().isoformat(), gift_code)
+        )
+        await con.commit()
+        cur = await con.execute("SELECT last_insert_rowid()")
+        wid = (await cur.fetchone())[0]
+
+    username = message.from_user.username
+    u_text = ("@" + username) if username else f"ID:{message.from_user.id}"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Tassyklat", callback_data=f"w_ok:{wid}")],
+        [InlineKeyboardButton(text="❌ Ret et", callback_data=f"w_no:{wid}")]
+    ])
+
+    text = (f"🆕 *Täze Çykarma Talebi!* #<b>{wid}</b>\n\n"
+            f"👤 *Ulanyjy:* <b>{u_text}</b>\n"
+            f"🆔 *ID:* <code>{message.from_user.id}</code>\n"
+            f"🎁 *Sowgat:* {gift_label}\n"
+            f"💰 *Möçber:* {fmt_stars(amt)}\n"
+            f"📨 *Kontakt:* {message.text.strip()}\n"
+            f"⏱ *Status:* <b>⏳ PENDING</b>\n\n"
+            f"📌 <i>Admin tassyklamagy üçin aşakdaky düwmä basyň:</i>")
+
+    if LOG_CHANNEL_ID:
+        try:
+            await bot.send_message(LOG_CHANNEL_ID, text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+
+    for aid in await admins_all():
+        try:
+            await bot.send_message(aid, text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+
+    await message.reply(f"🕐 Soragyňyz görkezildi (#{wid}). Admin tassyklamagyny garaşyň.", reply_markup=main_menu())
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data.startswith("w_ok:"))
+async def approve_withdrawal(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("⛔ Bu işlemi yapmaya yetkiniz yok!", show_alert=True)
+        return
+
+    wid = int(callback.data.split(":")[1])
+    admin_id = callback.from_user.id
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT user_id, amount, gift FROM withdrawals WHERE id=? AND status='pending'", (wid,))
+        row = await cur.fetchone()
+
+        if not row:
+            await callback.answer("❌ Bu çekim zaten işleme alınmış veya bulunamadı!", show_alert=True)
+            await callback.message.edit_text("❌ Bu çekim zaten işleme alınmış veya bulunamadı!")
+            return
+
+        user_id, amount, gift_code = row
+
+        admin_balance = await get_balance(admin_id)
+        if admin_balance < amount:
+            await callback.answer(f"❌ Admin bakiyesinde yeterli yıldız yok! Gerekli: {fmt_stars(amount)}",
+                                  show_alert=True)
+            return
+
+        ok = await sub_stars(admin_id, amount)
+        if not ok:
+            await callback.answer("❌ Admin bakiyesinden düşülemedi!", show_alert=True)
+            return
+
+        await add_stars(user_id, amount)
+        await con.execute("UPDATE withdrawals SET status='approved' WHERE id=?", (wid,))
+        await con.commit()
 
     try:
-        target_chat_id = int(context.args[0])
-    except:
-        await update.message.reply_text("Geçersiz chat_id!")
+        gift_name = GIFT_OPTIONS.get(gift_code, "Hediye")
+        await bot.send_message(
+            user_id,
+            f"🎉 *Tebrikler!* 🎉\n\n"
+            f"✅ *{gift_name}* hediyeniz onaylandı!\n"
+            f"💰 *{fmt_stars(amount)}* yıldız hesabınıza eklendi!\n"
+            f"📦 Hediye en kısa sürede size iletilecektir.\n\n"
+            f"💬 Sorularınız için admin ile iletişime geçin.",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        print(f"Kullanıcıya mesaj gönderilemedi: {e}")
+
+    await callback.message.edit_text(
+        f"✅ #{wid} numaralı çekim **onaylandı**!\n"
+        f"👤 Kullanıcıya {fmt_stars(amount)} yıldız gönderildi.\n"
+        f"💫 Admin bakiyesinden {fmt_stars(amount)} düşüldü.",
+        parse_mode="Markdown"
+    )
+    await callback.answer("✅ Çekim onaylandı ve yıldızlar gönderildi!")
+
+@dp.callback_query(lambda c: c.data.startswith("w_no:"))
+async def reject_withdrawal(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("⛔ Bu işlemi yapmaya yetkiniz yok!", show_alert=True)
         return
 
-    if target_chat_id not in user_map:
-        await update.message.reply_text("Bu kullanıcı botu başlatmamış.")
+    wid = int(callback.data.split(":")[1])
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT user_id, amount FROM withdrawals WHERE id=? AND status='pending'", (wid,))
+        row = await cur.fetchone()
+
+        if not row:
+            await callback.answer("❌ Bu çekim zaten işleme alınmış veya bulunamadı!", show_alert=True)
+            await callback.message.edit_text("❌ Bu çekim zaten işleme alınmış veya bulunamadı!")
+            return
+
+        user_id, amount = row
+        await con.execute("UPDATE withdrawals SET status='rejected' WHERE id=?", (wid,))
+        await con.commit()
+
+    try:
+        await bot.send_message(
+            user_id,
+            f"❌ *Üzgünüz!* ❌\n\n"
+            f"⚠️ {fmt_stars(amount)} değerindeki hediye talebiniz **reddedildi**.\n"
+            f"💫 Yıldızlarınız hesabınıza iade edilmedi.\n\n"
+            f"💬 Sebebini öğrenmek için admin ile iletişime geçin.",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        print(f"Kullanıcıya mesaj gönderilemedi: {e}")
+
+    await callback.message.edit_text(
+        f"❌ #{wid} numaralı çekim **reddedildi**!",
+        parse_mode="Markdown"
+    )
+    await callback.answer("❌ Çekim reddedildi!")
+
+@dp.callback_query(lambda c: c.data == "w_list")
+async def list_withdrawals(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
         return
 
-    pending_target[ADMIN_ID] = target_chat_id
-    await update.message.reply_text("Mesaj / foto / video gönderebilirsin.")
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute(
+            "SELECT id, user_id, amount, contact, status, created_at, gift FROM withdrawals ORDER BY id DESC LIMIT 20"
+        )
+        rows = await cur.fetchall()
 
+        if not rows:
+            await callback.message.edit_text(
+                "💼 *Çykarma sanaw* 💼\n\n"
+                "📭 Henüz hiç çekim talebi yok.",
+                reply_markup=admin_kb(),
+                parse_mode="Markdown"
+            )
+            return
 
-# Admin içerik gönderme
-async def handle_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    admin_id = update.message.from_user.id
+        text = "💼 *Çykarma sanaw* 💼\n\n"
+        for wid, uid, amount, contact, status, created_at, gift in rows:
+            status_emoji = "✅" if status == "approved" else "❌" if status == "rejected" else "⏳"
+            gift_name = GIFT_OPTIONS.get(gift, "Bilinmeyen")
+            text += f"#{wid} | {status_emoji} {status.upper()}\n"
+            text += f"👤 ID: {uid} | 🎁 {gift_name}\n"
+            text += f"💰 {fmt_stars(amount)} | 📨 {contact[:20]}\n"
+            text += f"⏱ {created_at[:16]}\n\n"
 
-    if admin_id != ADMIN_ID:
+        await callback.message.edit_text(
+            text,
+            reply_markup=admin_kb(),
+            parse_mode="Markdown"
+        )
+
+@dp.callback_query(lambda c: c.data == "faq")
+async def cb_faq(callback: CallbackQuery):
+    text = (
+        "📚 *Gollanma | FAQ* 📚\n\n"
+        "❓ *Nädip ýyldyz gazanmaly?*\n"
+        "- Kliker bilen her 10 minutda 0.1⭐\n"
+        "- Dostlary çagyrmak bilen her biri üçin 2⭐\n"
+        "- Gündelik bonus 1⭐\n"
+        "- Ýumuşlar we promokodlar\n\n"
+        "❓ *Nädip çalşyrmaly?*\n"
+        "- Balansyňyz 15⭐ ýetenden soň sowgat saýlap bilersiňiz\n"
+        "- Admin 24 sagat içinde tassyklar\n\n"
+        "❓ *Başga soraglar?*\n"
+        "- Adminler bilen habarlaşyň: @adminler"
+    )
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "games")
+async def cb_games(callback: CallbackQuery):
+    text = (
+        "🎮 *Mini Oýunlar* 🎮\n\n"
+        "🕹️ *1. San Tapyş Oýny* - 5⭐\n"
+        "🎯 *2. Target Oýny* - 3⭐\n"
+        "🎲 *3. Zarlar* - 2⭐\n\n"
+        "⚠️ *Bellik:* Mini oýunlar häzirlikde elýeterli däl 🛠️"
+    )
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "boost")
+async def cb_boost(callback: CallbackQuery):
+    text = (
+        "🚀 *Buustlar* 🚀\n\n"
+        "Buustlar bilen ýyldyz gazanyş tizligiňizi artdyryň!\n\n"
+        "🔸 *2x Buust* - 1 sagatlyk - 50⭐\n"
+        "🔸 *3x Buust* - 30 minutlyk - 75⭐\n"
+        "🔸 *5x Buust* - 15 minutlyk - 100⭐\n\n"
+        "⚠️ *Bellik:* Buustlar häzirlikde elýeterli däl 🛠️"
+    )
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "top")
+async def cb_top(callback: CallbackQuery):
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id, balance FROM users ORDER BY balance DESC LIMIT 10")
+        rows = await cur.fetchall()
+
+    lines = []
+    for i, (uid, bal) in enumerate(rows, start=1):
+        try:
+            user = await bot.get_chat(uid)
+            name = user.first_name or user.username or f"ID:{uid}"
+            if user.username:
+                name = f"@{user.username}"
+        except:
+            name = f"ID:{uid}"
+        lines.append(f"{i}. {name} - {fmt_stars(float(bal))}")
+
+    text = "🏆 *TOP Ulanyjylar* 🏆\n\n" + ("\n".join(lines) if lines else "— ýok —")
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "reviews")
+async def cb_reviews(callback: CallbackQuery):
+    text = (
+        "💭 *Teswirler* 💭\n\n"
+        "✨ *Aýlar:* 4.8/5\n"
+        "👥 *Ulanyjylar:* 12.4K\n"
+        "⭐ *Jemi ýyldyzlar:* 1.2M\n\n"
+        "*Iň soňky teswirler:*\n"
+        "✅ \"Ajaýyp bot, hakykatdanam işleýär!\"\n"
+        "✅ \"1 hepdede 100⭐ topladym!\"\n"
+        "✅ \"Adminler kömekçi we çalt!\"\n\n"
+        "Öz teswiriňizi @adminler üsti bilen iberiň!"
+    )
+    await callback.message.edit_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "seyf")
+async def cb_seyf(callback: CallbackQuery):
+    await ensure_user(callback.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT key, value FROM settings WHERE key LIKE 'seyf_%'")
+        rows = await cur.fetchall()
+
+        if not rows:
+            await callback.message.edit_text(
+                "🔐 *Seyf - dogry kody dogry tapyp, mugt ýyldyz al!* 🔐\n\n"
+                "Häzirlikde elýeterli seyf kodlary ýok. 🫤\n"
+                "Adminler täze kod goýançaky garaşyň...",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="⬅️ Yzyna", callback_data="back_earn")]
+                ]),
+                parse_mode="Markdown"
+            )
+            return
+
+        codes_display = []
+        for key, value in rows:
+            code = key.replace("seyf_", "")
+            stars = float(value)
+            codes_display.append(f"`{code}` - {fmt_stars(stars)}")
+
+        await callback.message.edit_text(
+            "🔐 *Seyf - dogry kody dogry tapyp, mugt ýyldyz al!* 🔐\n\n"
+            "Aşakdaky kodlary tapyň we ýazyň:\n" +
+            "\n".join(codes_display) +
+            "\n\nKody ýazmak üçin aşakdaky düwmä basyň:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔐 Kody girizmek", callback_data="enter_seyf_code")],
+                [InlineKeyboardButton(text="⬅️ Yzyna", callback_data="back_earn")]
+            ]),
+            parse_mode="Markdown"
+        )
+
+@dp.callback_query(lambda c: c.data == "enter_seyf_code")
+async def enter_seyf_code(callback: CallbackQuery, state: FSMContext):
+    await ensure_user(callback.from_user.id)
+    await state.set_state(SeyfFSM.waiting)
+    await callback.message.edit_text(
+        "🔐 Seyf koduny ýazyň:",
+        reply_markup=back_menu("⬅️ Yzyna", "seyf")
+    )
+
+@dp.message(SeyfFSM.waiting)
+async def seyf_redeem(message: Message, state: FSMContext):
+    code = message.text.strip().upper()
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT value FROM settings WHERE key=?", (f"seyf_{code}",))
+        row = await cur.fetchone()
+
+        if not row:
+            await message.reply("❌ Nädogry seyf kody.", reply_markup=main_menu())
+            await state.clear()
+            return
+
+        reward = float(row[0])
+        await add_stars(message.from_user.id, reward)
+        await con.execute("DELETE FROM settings WHERE key=?", (f"seyf_{code}",))
+        await con.commit()
+
+    bal = await get_balance(message.from_user.id)
+    await message.reply(
+        f"🎉 *Seyf Kody Kabul Edildi!* 🎉\n\n"
+        f"✅ *Alyndy:* +{fmt_stars(reward)}\n"
+        f"💰 *Täze balans:* `{fmt_stars(bal)}`",
+        reply_markup=main_menu(),
+        parse_mode="Markdown"
+    )
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "back_earn")
+async def back_earn(callback: CallbackQuery):
+    await cb_earn(callback)
+
+@dp.callback_query(lambda c: c.data == "back_home")
+async def back_home(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "✨ *Ýyldyz Fermer Botuna Hoş Geldiňiz!* ✨\n\n"
+        "Ýyldyzlary ferma etmek, dostlary çagyrmak we göni oýunlar bilen "
+        "ýyldyz gazanyň! Gazanan ýyldyzlaryňyzy sowgatlara çalşyryň we "
+        "hakyky harytlara eýe boluň! 🌟\n\n"
+        "🎰 *YENİ!* 777 Slot oyunu ile USDT kazanın!",
+        reply_markup=main_menu(),
+        parse_mode="Markdown"
+    )
+
+# ======= ADMIN CALLBACKS =======
+@dp.callback_query(lambda c: c.data == "a_add")
+async def a_add_admin(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminAddFSM.uid)
+    await callback.message.edit_text("👑 Admin olarak eklemek istediğiniz kullanıcının ID'sini girin:",
+                                     reply_markup=admin_kb())
+
+@dp.message(AdminAddFSM.uid)
+async def a_add_admin_val(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        uid = int(message.text.strip())
+    except Exception:
+        return await message.reply("❌ Geçersiz ID! Lütfen sayı girin.")
+
+    await add_admin(uid)
+    await message.reply(f"✅ {uid} ID'li kullanıcı admin olarak eklendi!", reply_markup=admin_kb())
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "a_del")
+async def a_del_admin(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminRemoveFSM.uid)
+    await callback.message.edit_text("🚫 Admin olarak çıkarmak istediğiniz kullanıcının ID'sini girin:",
+                                     reply_markup=admin_kb())
+
+@dp.message(AdminRemoveFSM.uid)
+async def a_del_admin_val(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        uid = int(message.text.strip())
+    except Exception:
+        return await message.reply("❌ Geçersiz ID! Lütfen sayı girin.")
+
+    if uid == 7279061074:
+        return await message.reply("❌ Ana admin çıkarılamaz!")
+
+    await remove_admin(uid)
+    await message.reply(f"✅ {uid} ID'li kullanıcı admin olarak çıkarıldı!", reply_markup=admin_kb())
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "seyf_code")
+async def a_seyf_code(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(SeyfFSM.waiting)
+    await callback.message.edit_text(
+        "🔐 Seyf kody giriziň format: `KOD STAR`\nMysal: `SEYF123 50`",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(SeyfFSM.waiting)
+async def a_seyf_create(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        await message.reply("Formato laýyk däl. Mysal: `SEYF123 50`", parse_mode="Markdown")
         return
 
-    if admin_id not in pending_target:
+    code = parts[0].upper()
+    reward = float(parts[1])
+
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
+            (f"seyf_{code}", str(reward))
+        )
+        await con.commit()
+
+    await message.reply(f"✅ Seyf kody döredildi: `{code}` → {fmt_stars(reward)}", reply_markup=admin_kb(),
+                        parse_mode="Markdown")
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "p_add")
+async def a_promo_add(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(PromoFSM.create)
+    await callback.message.edit_text(
+        "🎟 Promokod giriziň format: `KOD STAR AKTIVASIÝA`\nMysal: `NEW2025 5 100`",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(PromoFSM.create)
+async def a_promo_create(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) != 3:
+        await message.reply("Formato laýyk däl. Mysal: `NEW2025 5 100`", parse_mode="Markdown")
         return
 
-    chat_id = pending_target[admin_id]
+    code = parts[0].upper()
+    reward = float(parts[1])
+    remaining = int(parts[2])
 
-    # TEXT
-    if update.message.text:
-        await context.bot.send_message(chat_id=chat_id, text=update.message.text)
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute(
+            "INSERT OR REPLACE INTO promos(code, reward, remaining, created_by, created_at) VALUES(?,?,?,?,?)",
+            (code, reward, remaining, message.from_user.id, dt.datetime.utcnow().isoformat())
+        )
+        await con.commit()
 
-    # PHOTO
-    elif update.message.photo:
-        photo = update.message.photo[-1].file_id
-        await context.bot.send_photo(chat_id=chat_id, photo=photo)
+    await message.reply(f"✅ Promokod döredildi: `{code}` → {fmt_stars(reward)}, aktiwasiýa: {remaining}",
+                        reply_markup=admin_kb(), parse_mode="Markdown")
+    await state.clear()
 
-    # VIDEO
-    elif update.message.video:
-        video = update.message.video.file_id
-        await context.bot.send_video(chat_id=chat_id, video=video)
+@dp.callback_query(lambda c: c.data == "p_list")
+async def a_promo_list(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT code, reward, remaining FROM promos ORDER BY created_at DESC")
+        rows = await cur.fetchall()
+        text = "🎟 *Promokodlar* 🎟\n" + (
+            "\n".join([f"`{c}`: {fmt_stars(float(r))}, galan: {rem}" for c, r, rem in rows]) if rows else "— ýok —")
+        await callback.message.edit_text(text, reply_markup=admin_kb(), parse_mode="Markdown")
 
-    await update.message.reply_text("Gönderildi ✅")
-    del pending_target[admin_id]
+@dp.callback_query(lambda c: c.data == "set_ref")
+async def a_set_ref(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(SetRefFSM.waiting)
+    await callback.message.edit_text(f"Häzirki referal bonus: {fmt_stars(REF_BONUS)}\nTäze bahany ýazyň (san):",
+                                     reply_markup=admin_kb())
 
+@dp.message(SetRefFSM.waiting)
+async def a_set_ref_val(message: Message, state: FSMContext):
+    global REF_BONUS
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        REF_BONUS = float(message.text.replace(",", "."))
+    except Exception:
+        return await message.reply("San giriziň.")
+    await message.reply(f"✅ Täze referal bonus: {fmt_stars(REF_BONUS)}", reply_markup=admin_kb())
+    await state.clear()
 
-# TEST
-async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Bot çalışıyor ✅")
+@dp.callback_query(lambda c: c.data == "c_add")
+async def a_c_add(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(AddChannelFSM.waiting)
+    await callback.message.edit_text("Kanal username giriziň, mysal: `@kanal`", reply_markup=admin_kb(),
+                                     parse_mode="Markdown")
 
+@dp.message(AddChannelFSM.waiting)
+async def a_c_add_val(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    username = message.text.strip()
+    if not username.startswith("@"):
+        return await message.reply("Başynda @ bolmaly.")
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("INSERT OR IGNORE INTO channels(username) VALUES(?)", (username,))
+        await con.commit()
+    await message.reply(f"✅ Kanal goşuldy: {username}", reply_markup=admin_kb())
+    await state.clear()
 
-def main():
-    app = ApplicationBuilder().token(TOKEN).build()
+@dp.callback_query(lambda c: c.data == "c_del")
+async def a_c_del(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    chs = await required_channels()
+    if not chs:
+        return await callback.answer("Kanal ýok.")
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for ch in chs:
+        kb.inline_keyboard.append([InlineKeyboardButton(text=f"❌ {ch}", callback_data=f"c_del:{ch}")])
+    await callback.message.edit_text("Aýyrjak kanaly saýlaň:", reply_markup=kb)
 
-    # Komutlar
-    app.add_handler(CommandHandler("send", start_send))
-    app.add_handler(CommandHandler("test", test))
+@dp.callback_query(lambda c: c.data.startswith("c_del:"))
+async def a_c_del_do(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    ch = callback.data.split(":")[1]
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("DELETE FROM channels WHERE username=?", (ch,))
+        await con.commit()
+    await callback.answer("Pozuldy.")
+    await callback.message.edit_reply_markup(reply_markup=admin_kb())
 
-    # Önce admin content handler
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_content))
+@dp.callback_query(lambda c: c.data == "c_list")
+async def a_c_list(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    chs = await required_channels()
+    txt = "📢 *Mejbury kanallar* 📢\n" + ("\n".join(chs) if chs else "— ýok —")
+    await callback.message.edit_text(txt, reply_markup=admin_kb(), parse_mode="Markdown")
 
-    # sonra user register
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, register_user))
+@dp.callback_query(lambda c: c.data == "t_add")
+async def a_t_add(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(AddTaskFSM.title)
+    await callback.message.edit_text("Ýumuş adyny ýazyň:", reply_markup=admin_kb())
 
-    print("Bot çalışıyor...")
-    app.run_polling()
+@dp.message(AddTaskFSM.title)
+async def a_t_title(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    await state.update_data(title=message.text.strip())
+    await state.set_state(AddTaskFSM.url)
+    await message.reply("Ýumuş URL (kanal linki) giriziň, mysal: https://t.me/kanal")
 
+@dp.message(AddTaskFSM.url)
+async def a_t_url(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    await state.update_data(url=message.text.strip())
+    await state.set_state(AddTaskFSM.reward)
+    await message.reply("Bu ýumuş üçin ⭐ möçberi (san) giriziň:")
+
+@dp.message(AddTaskFSM.reward)
+async def a_t_reward(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        reward = float(message.text.replace(",", "."))
+    except Exception:
+        return await message.reply("San giriziň.")
+    data = await state.get_data()
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("INSERT INTO tasks(title, url, reward, type) VALUES(?,?,?,?)",
+                          (data["title"], data["url"], reward, "join"))
+        await con.commit()
+    await message.reply("✅ Ýumuş goşuldy.", reply_markup=admin_kb())
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "t_list")
+async def a_t_list(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    async with aiosqlite.connect(DB_PATH) as con:
+        cur = await con.execute("SELECT id, title, reward FROM tasks ORDER BY id DESC")
+        rows = await cur.fetchall()
+        if not rows:
+            return await callback.answer("Ýumuş ýok.")
+        kb = InlineKeyboardMarkup(inline_keyboard=[])
+        lines = []
+        for i, (tid, title, reward) in enumerate(rows, start=1):
+            lines.append(f"{i}) {title} – {int(reward)}⭐ (#{tid})")
+            kb.inline_keyboard.append([InlineKeyboardButton(text=f"🗑 #{tid}", callback_data=f"t_del:{tid}")])
+        await callback.message.edit_text("🧩 *Ýumuşlar:*\n" + "\n".join(lines), reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data.startswith("t_del:"))
+async def a_t_del(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        return
+    tid = int(callback.data.split(":")[1])
+    async with aiosqlite.connect(DB_PATH) as con:
+        await con.execute("DELETE FROM tasks WHERE id=?", (tid,))
+        await con.commit()
+    await callback.answer("Pozuldy.")
+    await callback.message.edit_reply_markup(reply_markup=admin_kb())
+
+@dp.callback_query(lambda c: c.data == "b_edit")
+async def a_b_edit(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    await state.set_state(BalanceFSM.uid)
+    await callback.message.edit_text(
+        "💳 *Balans düzetmek*\n\n"
+        "Ulanyjy ID giriziň:",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(BalanceFSM.uid)
+async def a_b_uid(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        uid = int(message.text.strip())
+    except Exception:
+        await message.reply("❌ Nädogry ID! San giriziň.")
+        return
+
+    await state.update_data(uid=uid)
+    await state.set_state(BalanceFSM.action)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Balans goş", callback_data="b_act:add")],
+        [InlineKeyboardButton(text="➖ Balans aýyr", callback_data="b_act:sub")]
+    ])
+    await message.reply(
+        f"👤 *Ulanyjy:* `{uid}`\n"
+        "Haýsy amaly ýerine ýetirmeli?",
+        reply_markup=kb,
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(lambda c: c.data.startswith("b_act:"), BalanceFSM.action)
+async def a_b_action(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    act = callback.data.split(":")[1]
+    await state.update_data(action=act)
+    await state.set_state(BalanceFSM.amount)
+    await callback.message.edit_text(
+        "✏️ *Möçberi giriziň:* (san)\n"
+        "Mysal: `10` ýa-da `0.5`",
+        reply_markup=admin_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(BalanceFSM.amount)
+async def a_b_amount(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        amt = float(message.text.replace(",", "."))
+    except Exception:
+        await message.reply("❌ Nädogry möçber! San giriziň.")
+        return
+
+    data = await state.get_data()
+    uid = int(data["uid"])
+
+    if data["action"] == "add":
+        await add_stars(uid, amt)
+        await message.reply(f"✅ {uid} ID-li ulanyja **+{fmt_stars(amt)}** goşuldy!", reply_markup=admin_kb(),
+                            parse_mode="Markdown")
+    else:
+        ok = await sub_stars(uid, amt)
+        if not ok:
+            await message.reply(f"❌ {uid} ID-li ulanyjynyň balansynda *{fmt_stars(amt)}* ýok!", parse_mode="Markdown")
+        else:
+            await message.reply(f"✅ {uid} ID-li ulanyjydan **-{fmt_stars(amt)}** aýryldy!", reply_markup=admin_kb(),
+                                parse_mode="Markdown")
+
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "click_set")
+async def click_set(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        return
+    cur = await get_setting("click_reward", str(CLICK_REWARD_DEFAULT))
+    await state.set_state(ClickSetFSM.reward)
+    await callback.message.edit_text(
+        f"🖱 Häzirki kliker baýragy: {fmt_stars(float(cur))} / {CLICK_COOLDOWN_MIN}m\n"
+        "Täze bahany ýazyň (mysal: 0.2):",
+        reply_markup=admin_kb()
+    )
+
+@dp.message(ClickSetFSM.reward)
+async def click_set_val(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id):
+        return
+    try:
+        val = float(message.text.replace(",", "."))
+        if val < 0:
+            raise ValueError()
+    except Exception:
+        return await message.reply("Pozitif sany giriziň (mysal: 0.2).")
+    await set_setting("click_reward", str(val))
+    await message.reply(f"✅ Täze kliker baýragy goýuldy: {fmt_stars(val)} / {CLICK_COOLDOWN_MIN}m",
+                        reply_markup=admin_kb())
+    await state.clear()
+
+# ======= STARTUP =======
+async def set_commands():
+    cmds = [
+        BotCommand(command="start", description="🚀 Başla"),
+        BotCommand(command="help", description="❓ Kömek"),
+        BotCommand(command="admin", description="🛠 Admin panel"),
+        BotCommand(command="set_slot_bet", description="🎰 Slot bahis miktarını ayarla")
+    ]
+    await bot.set_my_commands(cmds)
+
+async def main():
+    await init_db()
+    await set_commands()
+    print("🤖 Bot started successfully!")
+    print("🎰 777 Slot oyunu eklendi! (URL gerekmez!)")
+    print(f"💰 Slot Bahis: {SLOT_COST} USDT")
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        print("🛑 Bot stopped.")
